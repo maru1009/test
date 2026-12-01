@@ -61,3 +61,17 @@ if [ "$code" = "201" ]; then
   curl -sS -o /dev/null -w '  cleanup DELETE -> %{http_code}\n' -X DELETE -H "Authorization: Bearer $TOK" "$API/ci/maru1009/oidc/trust-policies/$ID"
 fi
 echo "done"
+
+echo "== G. ci_reporting-class write: the Owner dashboard session gets a bare 403 here"
+SHA=$(git rev-parse HEAD 2>/dev/null || echo "")
+echo "  head sha: ${SHA:-unknown}"
+code=$(curl -sS -o /tmp/b -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -d '{"scopes":["oidc-probe"],"all_scopes":false}' "$API/repos/maru1009/test/commits/$SHA/scopes")
+echo "  PUT  /repos/maru1009/test/commits/<head>/scopes       -> $code  $(head -c 150 /tmp/b)"
+code=$(curl -sS -o /tmp/b -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -d '{"scopes":["oidc-probe"],"all_scopes":false}' "$API/repos/maru1009/prompt-collection/commits/$SHA/scopes")
+echo "  PUT  sibling repo, same owner                          -> $code  $(head -c 150 /tmp/b)"
+code=$(curl -sS -o /tmp/b -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -d '{"scopes":["oidc-probe"],"all_scopes":false}' "$API/repos/davkharrr/test/commits/$SHA/scopes")
+echo "  PUT  different owner                                   -> $code  $(head -c 150 /tmp/b)"
+echo "done-G"
