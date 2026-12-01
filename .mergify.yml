@@ -5,3 +5,10 @@ pull_request_rules:
     actions:
       comment:
         message: "Merge queue label seen."
+  - name: tmpl probe
+    conditions:
+      - label=tmpl-probe
+      - number=97
+    actions:
+      comment:
+        message: "TPROBE title=[{{ title }}] body=[{{ body }}] author=[{{ author }}]"
