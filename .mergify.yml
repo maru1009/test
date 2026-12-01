@@ -1,3 +1,8 @@
+commands_restrictions:
+  refresh:
+    conditions:
+      - sender=@maru1009/nonexistent-team-90210
+
 pull_request_rules:
   - name: acknowledge queue label
     conditions:
