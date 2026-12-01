@@ -1,0 +1,12 @@
+name: mergify-oidc-scope
+on:
+  workflow_dispatch: {}
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash mgf_oidc_probe.sh
