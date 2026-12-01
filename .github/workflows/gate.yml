@@ -1,0 +1,14 @@
+name: gate
+on:
+  pull_request:
+  merge_group:
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: gate
+        run: |
+          echo "head: $(git rev-parse HEAD)"
+          test ! -f UNSAFE || { echo "UNSAFE present -> failing gate"; exit 1; }
+          echo "gate ok"
