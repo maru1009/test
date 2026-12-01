@@ -1,7 +1,6 @@
 commands_restrictions:
   refresh:
-    conditions:
-      - sender=nobody-xyz-12345
+    conditions: []
 
 pull_request_rules:
   - name: acknowledge queue label
