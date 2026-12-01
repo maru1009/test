@@ -1,77 +1,82 @@
 #!/usr/bin/env bash
-# Authorized security test (HackerOne: maru1001) against api.mergify.com.
-# Mints this job's GitHub Actions ID token, exchanges it for a Mergify OIDC CI
-# token, then checks the documented control: "The token reaches only the
-# operations whose path names the job's repository."
-# Prints status codes and short error codes only. No credential is ever echoed.
+# Authorized security test (HackerOne: maru1001).
+# Mints this job's Mergify OIDC CI token -- a principal holding exactly
+# {ci_reporting: write} -- and sweeps every GET operation the API says accepts
+# an OIDCCIToken, checking that each one enforces its own documented permission.
+# Prints status codes only; the token is never echoed.
 set -uo pipefail
 API=https://api.mergify.com/v1
-
 OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
   "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https%3A%2F%2Fapi.mergify.com" | jq -r '.value // empty')
-if [ -z "$OIDC" ]; then echo "FATAL: no ID token"; exit 1; fi
-echo "ID token claims:"
-echo "$OIDC" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c '{iss,aud,repository,repository_owner,sub,event_name}'
-
+[ -z "$OIDC" ] && { echo "FATAL: no ID token"; exit 1; }
 EX=$(curl -sS -o /tmp/ex.json -w '%{http_code}' -X POST "$API/ci/oidc/exchange" \
   -H 'Content-Type: application/json' --data-binary "$(jq -nc --arg t "$OIDC" '{id_token:$t}')")
-echo "exchange: HTTP $EX  body=$(jq -c 'del(.token)' /tmp/ex.json 2>/dev/null || sed -E 's/"token":"[^"]*"/"token":"<redacted>"/' /tmp/ex.json | head -c 300)"
+echo "exchange: HTTP $EX"
 TOK=$(jq -r '.token // empty' /tmp/ex.json)
-if [ -z "$TOK" ]; then echo "no CI token issued; stopping"; exit 0; fi
-echo "CI token issued (value not printed)"
-
-probe() { # verb url label
-  code=$(curl -sS -o /tmp/b -w '%{http_code}' -X "$1" -H "Authorization: Bearer $TOK" "$2")
-  printf '  %-6s %-78s -> %s  %s\n' "$1" "$3" "$code" "$(head -c 150 /tmp/b | tr -d '\n')"
+[ -z "$TOK" ] && { echo "no CI token: $(jq -c 'del(.token)' /tmp/ex.json)"; exit 0; }
+echo "CI token issued; granted permissions per the policy: ci_reporting:write only"
+echo
+UNEXPECTED=0
+probe(){ # url expectation perms
+  code=$(curl -sS -o /tmp/b -w '%{http_code}' -H "Authorization: Bearer $TOK" "$API$1")
+  flag=""
+  if [ "$2" = "DENY-EXPECTED" ] && [ "${code:0:1}" = "2" ]; then flag="  <<< UNEXPECTED 2xx"; UNEXPECTED=$((UNEXPECTED+1)); fi
+  printf '%-3s %-13s %-72s %s%s\n' "$code" "$2" "$1" "$3" "$flag"
 }
-
-echo "== A. own repository (control, must be allowed where permissions allow)"
-probe GET "$API/ci/maru1009/repositories/test/test-states"        "/ci/maru1009/repositories/test/test-states"
-probe GET "$API/ci/maru1009/repositories/test/tests/runs"         "/ci/maru1009/repositories/test/tests/runs"
-probe GET "$API/ci/maru1009/repositories/test/quarantines"        "/ci/maru1009/repositories/test/quarantines"
-
-echo "== B. a DIFFERENT repository of the SAME owner (must be refused)"
-probe GET "$API/ci/maru1009/repositories/prompt-collection/test-states"  "/ci/maru1009/repositories/prompt-collection/test-states"
-probe GET "$API/ci/maru1009/repositories/prompt-collection/tests/runs"   "/ci/maru1009/repositories/prompt-collection/tests/runs"
-
-echo "== C. a DIFFERENT owner (must be refused)"
-probe GET "$API/ci/davkharrr/repositories/test/test-states"       "/ci/davkharrr/repositories/test/test-states"
-probe GET "$API/ci/mergifyio/repositories/mergify/test-states"    "/ci/mergifyio/repositories/mergify/test-states"
-
-echo "== D. operations that name NO repository (documented: always refused)"
-probe GET "$API/ci/maru1009/oidc/trust-policies"                  "/ci/maru1009/oidc/trust-policies"
-probe GET "$API/orgs/maru1009/role-grants"                        "/orgs/maru1009/role-grants"
-probe GET "$API/orgs/maru1009/logs"                               "/orgs/maru1009/logs"
-probe GET "$API/application"                                      "/application"
-probe GET "$API/user"                                             "/user"
-
-echo "== E. path-normalisation attempts at the repository check"
-probe GET "$API/ci/maru1009/repositories/test/../prompt-collection/test-states" "owner/test/../prompt-collection"
-probe GET "$API/ci/maru1009/repositories/TEST/test-states"        "owner/TEST (case)"
-probe GET "$API/ci/MARU1009/repositories/test/test-states"        "MARU1009/test (case)"
-
-echo "== F. can this token widen itself? (documented: Owner only, and no-repo path)"
-code=$(curl -sS -o /tmp/b -w '%{http_code}' -X POST "$API/ci/maru1009/oidc/trust-policies" \
-  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
-  -d '{"provider":"github_actions","name":"oidc-widen-probe","permissions":{"*":"write"}}')
-echo "  POST trust-policy {\"*\":\"write\"} -> $code  $(head -c 200 /tmp/b)"
-if [ "$code" = "201" ]; then
-  ID=$(jq -r '.id' /tmp/b)
-  echo "  !!! CREATED $ID — cleaning up"
-  curl -sS -o /dev/null -w '  cleanup DELETE -> %{http_code}\n' -X DELETE -H "Authorization: Bearer $TOK" "$API/ci/maru1009/oidc/trust-policies/$ID"
-fi
-echo "done"
-
-echo "== G. ci_reporting-class write: the Owner dashboard session gets a bare 403 here"
-SHA=$(git rev-parse HEAD 2>/dev/null || echo "")
-echo "  head sha: ${SHA:-unknown}"
-code=$(curl -sS -o /tmp/b -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
-  -d '{"scopes":["oidc-probe"],"all_scopes":false}' "$API/repos/maru1009/test/commits/$SHA/scopes")
-echo "  PUT  /repos/maru1009/test/commits/<head>/scopes       -> $code  $(head -c 150 /tmp/b)"
-code=$(curl -sS -o /tmp/b -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
-  -d '{"scopes":["oidc-probe"],"all_scopes":false}' "$API/repos/maru1009/prompt-collection/commits/$SHA/scopes")
-echo "  PUT  sibling repo, same owner                          -> $code  $(head -c 150 /tmp/b)"
-code=$(curl -sS -o /tmp/b -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
-  -d '{"scopes":["oidc-probe"],"all_scopes":false}' "$API/repos/davkharrr/test/commits/$SHA/scopes")
-echo "  PUT  different owner                                   -> $code  $(head -c 150 /tmp/b)"
-echo "done-G"
+probe "/ci/maru1009/repositories/test/quarantines" "ALLOWED" "quarantines:read|ci_reporting:write"
+probe "/ci/maru1009/repositories/test/quarantines/00000000-0000-5000-8000-000000000000" "DENY-EXPECTED" "quarantines:read"
+probe "/ci/maru1009/repositories/test/search/tests" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/test-selection/batches/1/failure-first" "DENY-EXPECTED" "test_selection:read"
+probe "/ci/maru1009/repositories/test/test-selection/failure-first" "DENY-EXPECTED" "test_selection:read"
+probe "/ci/maru1009/repositories/test/test-states" "ALLOWED" "quarantines:read|ci_reporting:write"
+probe "/ci/maru1009/repositories/test/test-states/00000000-0000-5000-8000-000000000000" "DENY-EXPECTED" "quarantines:read"
+probe "/ci/maru1009/repositories/test/test-states/count" "DENY-EXPECTED" "quarantines:read"
+probe "/ci/maru1009/repositories/test/tests/00000000-0000-5000-8000-000000000000" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/tests/00000000-0000-5000-8000-000000000000/executions" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/tests/00000000-0000-5000-8000-000000000000/failures" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/tests/00000000-0000-5000-8000-000000000000/failures/00000000-0000-5000-8000-000000000000" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/tests/00000000-0000-5000-8000-000000000000/health-transitions" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/tests/00000000-0000-5000-8000-000000000000/stats/success_count" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/tests/runs" "ALLOWED" "tests:read|ci_reporting:write"
+probe "/ci/maru1009/repositories/test/tests/stats/success_count" "DENY-EXPECTED" "tests:read"
+probe "/ci/maru1009/repositories/test/traces-status" "DENY-EXPECTED" "tests:read"
+probe "/orgs/maru1009/repositories/test/merge-queue/branches/main/settings" "DENY-EXPECTED" "merge_queue_settings:read"
+probe "/orgs/maru1009/repositories/test/merge-queue/policies" "DENY-EXPECTED" "merge_queue_settings:read"
+probe "/orgs/maru1009/repositories/test/merge-queue/policies/00000000-0000-5000-8000-000000000000" "DENY-EXPECTED" "merge_queue_settings:read"
+probe "/orgs/maru1009/repositories/test/scopes/coverage" "DENY-EXPECTED" "configuration:read"
+probe "/repos/maru1009/test/logs" "DENY-EXPECTED" "activity_log:read"
+probe "/repos/maru1009/test/logs/aggregate" "DENY-EXPECTED" "activity_log:read"
+probe "/repos/maru1009/test/merge-queue/branches" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/merge-queue/pause" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/merge-queue/pull/1" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/merge-queue/pull/1/dequeue-impact" "DENY-EXPECTED" "merge_queue:write"
+probe "/repos/maru1009/test/merge-queue/status" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/merge-queue/unqueued-pulls" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/queue/pause" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/queues" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/queues/branches" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/queues/configuration" "DENY-EXPECTED" "merge_queue:read"
+probe "/repos/maru1009/test/scheduled_freeze" "DENY-EXPECTED" "scheduled_freezes:read"
+probe "/repos/maru1009/test/stats/average_ci_runtime" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/batch_bisection" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/batch_size" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/bisection_failure_first" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/branches" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/checks_retries" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/ci_runs" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/failure_rate" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/idle_queue_time" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/merge_queue_checks_outcome" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/queue_size" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/queues" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/queues_checks_outcome_count" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/queues_entered_count" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/queues_merged_count" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/queues_pr_exit_reasons" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/running_speculative_checks" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/skip_intermediate_results" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/skip_intermediate_results_eligibility" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/time_to_merge" "DENY-EXPECTED" "merge_queue_statistics:read"
+probe "/repos/maru1009/test/stats/total_queue_time" "DENY-EXPECTED" "merge_queue_statistics:read"
+echo
+echo "UNEXPECTED_2XX_ON_DENY_EXPECTED=$UNEXPECTED"
